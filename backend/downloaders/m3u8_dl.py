@@ -103,6 +103,16 @@ async def _peek(resp: "httpx.Response", limit: int = 2048) -> str:
     except Exception:  # noqa: BLE001 — body is a nicety, not required
         return ""
 
+_DASH_ROOT_RE = re.compile(r"<MPD[\s>]")
+
+
+def _looks_like_dash(text: str) -> bool:
+    """True when the text is an MPEG-DASH manifest. The root element can sit
+    behind an XML declaration and comments, so this searches for it rather
+    than anchoring at the start."""
+    return bool(_DASH_ROOT_RE.search(text))
+
+
 async def _preflight(url: str, headers: dict[str, str]) -> Optional[str]:
     """Fetch the playlist once, with exactly the headers the downloader will
     use, to find out whether it is reachable at all.
@@ -134,6 +144,10 @@ async def _preflight(url: str, headers: dict[str, str]) -> Optional[str]:
                     if not stripped:
                         return None
                     if stripped.startswith("#EXTM3U"):
+                        return None
+                    # A DASH manifest is XML, so it starts with "<" just like
+                    # a web page does. Recognise it before the HTML check.
+                    if _looks_like_dash(stripped):
                         return None
                     ctype = resp.headers.get("content-type", "").lower()
                     if stripped[:1] == "<" or "html" in ctype:
@@ -278,6 +292,13 @@ def _build_headers(url: str, referer: Optional[str], extra: Optional[dict[str, s
 @register
 class M3U8Downloader(BaseDownloader):
     name = "m3u8"
+    # Container that separately delivered video and audio are muxed into once
+    # the download finishes (N_m3u8DL-RE's -M). None leaves its output as is.
+    mux_format: Optional[str] = None
+
+    def _stream_url(self, url: str) -> str:
+        """The manifest URL to hand to N_m3u8DL-RE for a requested URL."""
+        return _innermost_m3u8_url(url)
 
     @classmethod
     def can_handle(cls, url: str, *, content_hint: Optional[str] = None) -> bool:
@@ -384,7 +405,7 @@ class M3U8Downloader(BaseDownloader):
         # Duplicating only its weaker regex half would fail on exactly the
         # sites that need the sniff. A page URL reaching this far is caught
         # by the preflight below, which says so in as many words.
-        stream_url = _innermost_m3u8_url(request.url)
+        stream_url = self._stream_url(request.url)
         page_headers: dict[str, str] = {}
 
         base = (request.filename_override or request.title or "video").strip()
@@ -420,6 +441,8 @@ class M3U8Downloader(BaseDownloader):
         ff = tools.resolve_ffmpeg()
         if ff:
             args += ["--ffmpeg-binary-path", ff]
+            if self.mux_format:
+                args += ["-M", f"format={self.mux_format}"]
 
         # Headers — configured defaults first, then whatever this specific
         # request carries (probe-derived Referer, or a Referer the user typed
@@ -530,3 +553,46 @@ class M3U8Downloader(BaseDownloader):
         out = str(candidates[0]) if candidates else ""
         await on_progress(ProgressEvent(percent=100.0, status="done", output_file=out))
         return out
+
+
+@register
+class DashDownloader(M3U8Downloader):
+    """MPEG-DASH (.mpd) streams.
+
+    N_m3u8DL-RE reads DASH manifests natively, so the download itself is the
+    HLS path unchanged. What differs is how a URL is recognised, the probe,
+    and muxing: DASH delivers video and audio as separate tracks, so without
+    a mux step the result is a silent video file next to an audio file."""
+
+    name = "dash"
+    mux_format = "mp4"
+
+    @classmethod
+    def can_handle(cls, url: str, *, content_hint: Optional[str] = None) -> bool:
+        if urlparse(url).path.lower().endswith(".mpd"):
+            return True
+        return bool(content_hint and "dash+xml" in content_hint.lower())
+
+    def _stream_url(self, url: str) -> str:
+        return url
+
+    async def probe(self, url: str, *, referer: Optional[str] = None) -> InspectResult:
+        headers = _build_headers(url, referer)
+        async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
+            r = await client.get(url, headers=headers)
+            r.raise_for_status()
+            manifest = r.text
+        if not _looks_like_dash(manifest[:4096]):
+            raise ValueError("This URL did not return a DASH manifest (.mpd).")
+
+        # Only automatic selection is offered: the best video and the best
+        # audio track. Listing each Representation is left for later.
+        return InspectResult(
+            type="dash",
+            source_url=url,
+            resolved_url=url,
+            title=Path(urlparse(url).path).stem or "stream",
+            formats=[FormatOption(id="best", label="Best (auto)")],
+            headers=headers,
+            downloader=self.name,
+        )
