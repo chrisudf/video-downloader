@@ -21,7 +21,7 @@ class FormatOption(BaseModel):
 
 class InspectResult(BaseModel):
     """Returned by /api/inspect — what a URL has."""
-    type: Literal["youtube", "m3u8", "generic", "unknown"]
+    type: Literal["youtube", "m3u8", "dash", "generic", "unknown"]
     source_url: str
     resolved_url: Optional[str] = None
     title: Optional[str] = None
