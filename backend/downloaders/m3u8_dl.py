@@ -103,6 +103,8 @@ async def _peek(resp: "httpx.Response", limit: int = 2048) -> str:
     except Exception:  # noqa: BLE001 — body is a nicety, not required
         return ""
 
+_VIDEO_SUFFIXES = {".mp4", ".mkv", ".ts", ".m4v", ".webm", ".mov", ".flv"}
+
 _DASH_ROOT_RE = re.compile(r"<MPD[\s>]")
 
 
@@ -292,9 +294,13 @@ def _build_headers(url: str, referer: Optional[str], extra: Optional[dict[str, s
 @register
 class M3U8Downloader(BaseDownloader):
     name = "m3u8"
-    # Container that separately delivered video and audio are muxed into once
-    # the download finishes (N_m3u8DL-RE's -M). None leaves its output as is.
-    mux_format: Optional[str] = None
+    # Container the downloaded tracks are muxed into once the download
+    # finishes (N_m3u8DL-RE's -M). Many HLS masters carry audio as separate
+    # renditions (EXT-X-MEDIA TYPE=AUDIO); without a mux step the result is a
+    # silent video next to loose .m4a/.srt files. Muxing a stream whose audio
+    # is already inside the video segments just remuxes it into MP4.
+    # None leaves N_m3u8DL-RE's output as is.
+    mux_format: Optional[str] = "mp4"
 
     def _stream_url(self, url: str) -> str:
         """The manifest URL to hand to N_m3u8DL-RE for a requested URL."""
@@ -436,6 +442,12 @@ class M3U8Downloader(BaseDownloader):
         else:
             args += ["--auto-select"]
 
+        # N_m3u8DL-RE 0.5.x crashes (NullReferenceException) on WebVTT
+        # subtitles packed in MP4 ("wvtt"), common in DASH, after the video
+        # and audio have already downloaded. Drop those tracks; plain .vtt
+        # subtitles are unaffected and still get muxed in.
+        args += ["--drop-subtitle", "codecs=wvtt:for=all"]
+
         # ffmpeg location (for muxing). Resolve via PATH — the raw config
         # value may be a bare "ffmpeg", whose .parent "." would be wrong.
         ff = tools.resolve_ffmpeg()
@@ -549,7 +561,13 @@ class M3U8Downloader(BaseDownloader):
             raise RuntimeError(reason)
 
         # Find the produced file — N_m3u8DL-RE writes <save-name>.<ext>
-        candidates = sorted(save_dir.glob(f"{safe_title}.*"), key=lambda p: p.stat().st_mtime, reverse=True)
+        # When nothing was muxed (no ffmpeg) the save name is shared by the
+        # video and its loose audio/subtitle files, so prefer the video.
+        candidates = sorted(
+            save_dir.glob(f"{safe_title}.*"),
+            key=lambda p: (p.suffix.lower() in _VIDEO_SUFFIXES, p.stat().st_mtime),
+            reverse=True,
+        )
         out = str(candidates[0]) if candidates else ""
         await on_progress(ProgressEvent(percent=100.0, status="done", output_file=out))
         return out
