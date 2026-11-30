@@ -122,6 +122,30 @@ def _youtube_args(url: str) -> list[str]:
     return args
 
 
+_BILIBILI_HOSTS = ("bilibili.com",)
+
+
+def _is_bilibili(url: str) -> bool:
+    host = urlsplit(url if "//" in url else f"//{url}").hostname or ""
+    host = host.lower()
+    return any(host == h or host.endswith(f".{h}") for h in _BILIBILI_HOSTS)
+
+
+def _site_download_args(url: str) -> list[str]:
+    """Download-only flags a particular site needs.
+
+    Bilibili serves video and audio as two whole .m4s files, and part of its
+    CDN (upos-*-mirrorcosov.bilivideo.com, verified 2026-11-30) answers a GET
+    without a Range header with "HTTP Error 567". yt-dlp fetches a plain file
+    in one request with no Range, so the audio failed after the video had
+    already downloaded. --http-chunk-size makes every request a ranged one;
+    it also lifted throughput from ~0.7 to ~11 MiB/s on the same file.
+    """
+    if _is_bilibili(url):
+        return ["--http-chunk-size", "10M"]
+    return []
+
+
 async def _probe_via_exe(url: str) -> dict[str, Any]:
     """Ask yt-dlp.exe for metadata as JSON. Preferred path — the bundled
     JS runtime handles YouTube's current n-challenge / bot check better
@@ -276,7 +300,12 @@ class YouTubeDownloader(BaseDownloader):
             "--no-color",
             "--concurrent-fragments", "4",
             "--retries", "10",
+            # yt-dlp otherwise writes its output in the console code page
+            # when piped; on Windows a Chinese title came out as "?" and the
+            # "Destination:" path parsed below pointed at no file.
+            "--encoding", "utf-8",
         ]
+        args += _site_download_args(request.url)
         # --ffmpeg-location accepts either the binary or its directory. Resolve
         # via PATH — deriving .parent from a bare "ffmpeg" yields "." and
         # makes yt-dlp look for ffmpeg in the CWD only, breaking merges.
