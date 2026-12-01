@@ -389,6 +389,14 @@ class YouTubeDownloader(BaseDownloader):
             # Stale yt-dlp is the most common root cause of download failures too.
             info_v = await tools._ytdlp_info()
             hint = tools.stale_hint(info_v.get("age_days"))
+            # Bilibili answers 412 to every request from an address it has
+            # rate-limited, cookies or not (seen 2026-12-01 after a day of
+            # test downloads); it is not something an update fixes.
+            if _is_bilibili(request.url) and "HTTP Error 412" in "\n".join(log_tail):
+                hint = (
+                    "Bilibili is temporarily refusing requests from this network "
+                    "(HTTP 412, rate limiting). Wait a while and try again."
+                )
             msg = f"exit {rc}: {tail}"
             if hint:
                 msg += f"\n\n💡 {hint}"
