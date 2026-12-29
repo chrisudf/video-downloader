@@ -31,6 +31,8 @@ class InspectResult(BaseModel):
     formats: list[FormatOption] = Field(default_factory=list)
     headers: dict[str, str] = Field(default_factory=dict)
     downloader: str
+    # Something the user should know although the probe succeeded.
+    notice: Optional[str] = None
     raw: dict[str, Any] = Field(default_factory=dict)
 
 

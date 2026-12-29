@@ -91,7 +91,48 @@ def _is_youtube(url: str) -> bool:
     return any(host == h or host.endswith(f".{h}") for h in _YT_HOSTS)
 
 
-def _youtube_args(url: str) -> list[str]:
+def _pinned_client(url: str) -> str:
+    """The configured youtube_player_client if it applies to `url`, else ""."""
+    if not _is_youtube(url):
+        return ""
+    return str(getattr(config, "youtube_player_client", "") or "").strip()
+
+
+# Failures another player client may not have. Anything else (private video,
+# no network, disk full, ffmpeg) would only fail a second time, after
+# downloading everything again.
+_CLIENT_FAILURE_RE = re.compile(
+    r"Requested format is not available|No video formats found|"
+    r"Only images are available|HTTP Error 403|page needs to be reloaded|"
+    r"Sign in to confirm you.{1,3}re not a bot",
+    re.IGNORECASE,
+)
+
+
+# YouTube refuses some of the media URLs it hands out: on 2026-12-29 between
+# one download in ten and one in three got a 403, on both the August nightly
+# and 2026.12.12, and the next extraction usually worked. yt-dlp's own
+# --retries reuses the refused URL, so only a new run helps.
+_MAX_403_RETRIES = 3
+
+
+def _fatal_lines(log: list[str]) -> str:
+    """The lines saying why yt-dlp stopped. The rest can mention errors it
+    recovered from, such as a 403 on a fragment that then downloaded."""
+    return "\n".join(x for x in log if "ERROR:" in x or "Giving up after" in x)
+
+
+def _should_drop_pin(url: str, error: str) -> bool:
+    """Whether to retry `url` with yt-dlp's own client selection.
+
+    A pinned client is right only until YouTube changes what it serves that
+    client: "web" was pinned while the default 403'd, and by 2026-12-29 it
+    returned images only while the default worked.
+    """
+    return bool(_pinned_client(url)) and bool(_CLIENT_FAILURE_RE.search(error))
+
+
+def _youtube_args(url: str, *, use_pin: bool = True) -> list[str]:
     """Flags that keep YouTube downloads working, shared by probe and download.
 
     Two independent breakages, both of which must be worked around or the
@@ -108,12 +149,14 @@ def _youtube_args(url: str) -> list[str]:
 
     MUST be applied identically to probe and download: the probe's format ids
     come from whichever client answered, and a download using a different
-    client would be asked for an id that client never offered.
+    client would be asked for an id that client never offered. The fallback
+    in _should_drop_pin keeps to this: the ids we offer are height selectors,
+    not itags, and a download that hits the same failure drops the pin too.
     """
     args: list[str] = []
     if not _is_youtube(url):
         return args
-    client = str(getattr(config, "youtube_player_client", "") or "").strip()
+    client = _pinned_client(url) if use_pin else ""
     if client:
         args += ["--extractor-args", f"youtube:player_client={client}"]
     runtime = _detect_js_runtime()
@@ -122,7 +165,7 @@ def _youtube_args(url: str) -> list[str]:
     return args
 
 
-async def _probe_via_exe(url: str) -> dict[str, Any]:
+async def _probe_via_exe(url: str, *, use_pin: bool = True) -> dict[str, Any]:
     """Ask yt-dlp.exe for metadata as JSON. Preferred path — the bundled
     JS runtime handles YouTube's current n-challenge / bot check better
     than the pip package."""
@@ -140,7 +183,7 @@ async def _probe_via_exe(url: str) -> dict[str, Any]:
     # metadata behind a Cookie/Referer fails here before the user ever gets a
     # format list.
     args += _header_args(config.headers())
-    args += _youtube_args(url)
+    args += _youtube_args(url, use_pin=use_pin)
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
@@ -152,8 +195,36 @@ async def _probe_via_exe(url: str) -> dict[str, Any]:
         err = stderr.decode("utf-8", errors="replace").strip() or "yt-dlp.exe returned no output"
         # Strip ANSI colour codes yt-dlp emits on some terminals
         err = re.sub(r"\x1b\[[0-9;]*m", "", err)
-        raise RuntimeError(err[-400:])
+        # Long enough to keep the start of the bot-check message, which
+        # _CLIENT_FAILURE_RE has to see.
+        raise RuntimeError(err[-1000:])
     return json.loads(stdout.decode("utf-8", errors="replace"))
+
+
+async def _probe_with_fallback(url: str) -> tuple[dict[str, Any], Optional[str]]:
+    """Probe, dropping a pinned client that no longer works. Returns the
+    metadata and a notice for the user when the pin had to be dropped."""
+    try:
+        return await _probe_via_exe(url), None
+    except RuntimeError as e:
+        if not _should_drop_pin(url, str(e)):
+            raise
+    client = _pinned_client(url)
+    try:
+        info = await _probe_via_exe(url, use_pin=False)
+    except RuntimeError as e:
+        raise RuntimeError(f"{e}\n\n{_both_failed_note(client)}") from e
+    return info, (
+        f"youtube_player_client \"{client}\" 已失效，这次改用 yt-dlp 默认客户端。"
+        f"建议把 config.json 里的这一项清空。"
+    )
+
+
+def _both_failed_note(client: str) -> str:
+    return (
+        f"Tried youtube_player_client \"{client}\" and yt-dlp's default "
+        f"client selection; both failed."
+    )
 
 
 async def _probe_via_pip(url: str) -> dict[str, Any]:
@@ -176,6 +247,72 @@ async def _probe_via_pip(url: str) -> dict[str, Any]:
     return await asyncio.to_thread(_run)
 
 
+async def _run_ytdlp(
+    args: list[str],
+    on_progress: ProgressCallback,
+    cancel_event: asyncio.Event,
+) -> tuple[int, list[str], Optional[str]]:
+    """Run one yt-dlp download, reporting progress as it goes. Returns the
+    exit code, the last lines of output, and the output path if it named one."""
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        **tools.SPAWN_KWARGS,  # no console window from the packaged GUI build
+    )
+    assert proc.stdout is not None
+
+    async def cancel_watcher() -> None:
+        await cancel_event.wait()
+        if proc.returncode is None:
+            proc.terminate()
+
+    watcher_task = asyncio.create_task(cancel_watcher())
+
+    log_tail: list[str] = []
+    last_pct = 0.0
+    output_file: Optional[str] = None
+
+    try:
+        while True:
+            line = await proc.stdout.readline()
+            if not line:
+                break
+            raw = line.decode("utf-8", errors="replace").rstrip()
+            if not raw:
+                continue
+            log_tail.append(raw)
+            if len(log_tail) > 30:
+                del log_tail[:-30]
+
+            m = _PROGRESS_RE.search(raw)
+            if m:
+                pct = float(m.group("pct"))
+                if pct >= last_pct or pct < 1.0:
+                    last_pct = pct
+                    await on_progress(
+                        ProgressEvent(
+                            percent=pct,
+                            speed=m.group("speed").strip(),
+                            eta=m.group("eta"),
+                            status="running",
+                        )
+                    )
+                continue
+
+            dest = _DEST_RE.search(raw)
+            if dest:
+                output_file = dest.group("path").strip().strip('"')
+
+            # Anything else: surface as log line
+            await on_progress(ProgressEvent(percent=last_pct, status="running", message=raw[-160:]))
+
+        rc = await proc.wait()
+    finally:
+        watcher_task.cancel()
+    return rc, log_tail, output_file
+
+
 @register
 class YouTubeDownloader(BaseDownloader):
     name = "youtube"
@@ -188,8 +325,9 @@ class YouTubeDownloader(BaseDownloader):
         # Prefer the exe. Only fall back to the pip package when the exe is
         # genuinely absent — never on YouTube errors, since the pip package
         # tends to be strictly less capable than the exe on those.
+        notice: Optional[str] = None
         try:
-            info = await _probe_via_exe(url)
+            info, notice = await _probe_with_fallback(url)
         except FileNotFoundError:
             info = await _probe_via_pip(url)
         except Exception as e:  # noqa: BLE001
@@ -237,6 +375,7 @@ class YouTubeDownloader(BaseDownloader):
             uploader=info.get("uploader") or info.get("channel"),
             formats=options,
             downloader=self.name,
+            notice=notice,
             raw={"extractor": info.get("extractor"), "id": info.get("id")},
         )
 
@@ -292,71 +431,41 @@ class YouTubeDownloader(BaseDownloader):
             **normalize_headers(config.headers()),
             **normalize_headers(request.headers),
         })
+
         # Same client/runtime the probe used — see _youtube_args.
-        args += _youtube_args(request.url)
-
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            **tools.SPAWN_KWARGS,  # no console window from the packaged GUI build
+        rc, log_tail, output_file = await _run_ytdlp(
+            args + _youtube_args(request.url), on_progress, cancel_event,
         )
-        assert proc.stdout is not None
-
-        async def cancel_watcher() -> None:
-            await cancel_event.wait()
-            if proc.returncode is None:
-                proc.terminate()
-
-        watcher_task = asyncio.create_task(cancel_watcher())
-
-        log_tail: list[str] = []
-        last_pct = 0.0
-        output_file: Optional[str] = None
-
-        try:
-            while True:
-                line = await proc.stdout.readline()
-                if not line:
-                    break
-                raw = line.decode("utf-8", errors="replace").rstrip()
-                if not raw:
-                    continue
-                log_tail.append(raw)
-                if len(log_tail) > 30:
-                    del log_tail[:-30]
-
-                m = _PROGRESS_RE.search(raw)
-                if m:
-                    pct = float(m.group("pct"))
-                    if pct >= last_pct or pct < 1.0:
-                        last_pct = pct
-                        await on_progress(
-                            ProgressEvent(
-                                percent=pct,
-                                speed=m.group("speed").strip(),
-                                eta=m.group("eta"),
-                                status="running",
-                            )
-                        )
-                    continue
-
-                dest = _DEST_RE.search(raw)
-                if dest:
-                    output_file = dest.group("path").strip().strip('"')
-
-                # Anything else: surface as log line
-                await on_progress(ProgressEvent(percent=last_pct, status="running", message=raw[-160:]))
-
-            rc = await proc.wait()
-        finally:
-            watcher_task.cancel()
+        client = _pinned_client(request.url)
+        dropped_pin = False
+        retries_403 = _MAX_403_RETRIES if _is_youtube(request.url) else 0
+        while rc != 0 and not cancel_event.is_set():
+            output = _fatal_lines(log_tail)
+            if not dropped_pin and _should_drop_pin(request.url, output):
+                dropped_pin = True
+                # --no-continue: the default client may pick another format
+                # that lands on the same filename, and resuming the pinned
+                # attempt's .part would splice two different streams together.
+                args.append("--no-continue")
+                message = f'youtube_player_client "{client}" failed; retrying with yt-dlp\'s default'
+            elif retries_403 and "HTTP Error 403" in output:
+                retries_403 -= 1
+                message = "HTTP 403; retrying with fresh media URLs"
+            else:
+                break
+            await on_progress(ProgressEvent(status="running", message=message))
+            rc, log_tail, output_file = await _run_ytdlp(
+                args + _youtube_args(request.url, use_pin=not dropped_pin),
+                on_progress, cancel_event,
+            )
 
         if cancel_event.is_set():
             await on_progress(ProgressEvent(status="error", message="cancelled"))
             raise asyncio.CancelledError("cancelled")
         if rc != 0:
             tail = " | ".join(log_tail[-5:])
+            if dropped_pin:
+                tail += f"\n\n{_both_failed_note(client)}"
             # Stale yt-dlp is the most common root cause of download failures too.
             info_v = await tools._ytdlp_info()
             hint = tools.stale_hint(info_v.get("age_days"))
