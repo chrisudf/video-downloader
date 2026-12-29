@@ -138,6 +138,33 @@ def test_download_does_not_repeat_unrelated_failures(ytdlp, tmp_path):
     assert len(ytdlp.calls()) == 1
 
 
+@pytest.mark.parametrize("pin", ["web", ""])
+def test_download_ignores_a_403_it_recovered_from(ytdlp, tmp_path, pin):
+    error = (
+        "[download] Got error: HTTP Error 403: Forbidden. Retrying (1/10)...\n"
+        "ERROR: No space left on device"
+    )
+    ytdlp(pin, error, error)
+    with pytest.raises(RuntimeError, match="No space left"):
+        download(tmp_path)
+    assert len(ytdlp.calls()) == 1
+
+
+def test_download_retries_when_fragments_give_up_on_403(ytdlp, tmp_path, monkeypatch):
+    ytdlp(default_error=(
+        "[download] Got error: HTTP Error 403: Forbidden. Giving up after 10 retries\n"
+        "ERROR: fragment 1 not found, unable to continue"
+    ))
+    monkeypatch.setenv("FAKE_FAIL_FIRST", "1")
+    download(tmp_path)
+    assert len(ytdlp.calls()) == 2
+
+
+def test_probe_recognises_the_long_bot_check_message(ytdlp):
+    ytdlp("web", "ERROR: [youtube] abc: Sign in to confirm you're not a bot. " + "x" * 500)
+    assert probe().notice
+
+
 def test_download_reports_when_both_fail(ytdlp, tmp_path):
     ytdlp("web", FORBIDDEN, FORBIDDEN)
     with pytest.raises(RuntimeError, match="both failed"):

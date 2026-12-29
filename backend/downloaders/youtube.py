@@ -116,6 +116,12 @@ _CLIENT_FAILURE_RE = re.compile(
 _MAX_403_RETRIES = 3
 
 
+def _fatal_lines(log: list[str]) -> str:
+    """The lines saying why yt-dlp stopped. The rest can mention errors it
+    recovered from, such as a 403 on a fragment that then downloaded."""
+    return "\n".join(x for x in log if "ERROR:" in x or "Giving up after" in x)
+
+
 def _should_drop_pin(url: str, error: str) -> bool:
     """Whether to retry `url` with yt-dlp's own client selection.
 
@@ -189,7 +195,9 @@ async def _probe_via_exe(url: str, *, use_pin: bool = True) -> dict[str, Any]:
         err = stderr.decode("utf-8", errors="replace").strip() or "yt-dlp.exe returned no output"
         # Strip ANSI colour codes yt-dlp emits on some terminals
         err = re.sub(r"\x1b\[[0-9;]*m", "", err)
-        raise RuntimeError(err[-400:])
+        # Long enough to keep the start of the bot-check message, which
+        # _CLIENT_FAILURE_RE has to see.
+        raise RuntimeError(err[-1000:])
     return json.loads(stdout.decode("utf-8", errors="replace"))
 
 
@@ -432,7 +440,7 @@ class YouTubeDownloader(BaseDownloader):
         dropped_pin = False
         retries_403 = _MAX_403_RETRIES if _is_youtube(request.url) else 0
         while rc != 0 and not cancel_event.is_set():
-            output = "\n".join(log_tail)
+            output = _fatal_lines(log_tail)
             if not dropped_pin and _should_drop_pin(request.url, output):
                 dropped_pin = True
                 # --no-continue: the default client may pick another format
