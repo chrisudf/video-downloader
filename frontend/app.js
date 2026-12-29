@@ -55,7 +55,8 @@ inspectBtn.addEventListener("click", async () => {
     });
     currentInspection = data;
     renderInspection(data);
-    inspectStatus.textContent = `✓ 识别为 ${data.downloader}，找到 ${data.formats.length} 个格式`;
+    inspectStatus.textContent = `✓ 识别为 ${data.downloader}，找到 ${data.formats.length} 个格式`
+      + (data.notice ? ` · ⚠ ${data.notice}` : "");
     inspectStatus.className = "status ok";
   } catch (e) {
     inspectStatus.textContent = `× ${e.message}`;

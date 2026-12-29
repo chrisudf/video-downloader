@@ -116,6 +116,8 @@ nightly succeeded).
   `tv` (one value, not several: yt-dlp merges format lists across listed
   clients, and a selector then matches a format from a client that cannot
   serve it — which client works is network-dependent, so test on yours).
+  If the pinned client stops working, the app retries with yt-dlp's default
+  and says so; clear the setting when you see that.
 - `js_runtime` — empty auto-detects `deno` → `node` → `bun` on `PATH`, and
   first-run bootstrap installs deno if none is found. Accepts a bare name
   (`deno`), a path to the executable, or yt-dlp's own `name:path` spelling.
