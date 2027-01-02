@@ -12,7 +12,8 @@ A local web UI for downloading videos from YouTube, HLS (`.m3u8`) streams, and J
 - **HLS / `.m3u8`** — via [`N_m3u8DL-RE`](https://github.com/nilaoda/N_m3u8DL-RE), with custom `Referer` / `User-Agent` headers
 - **JS-heavy pages** — Playwright opens a headless (or visible) Chromium and intercepts the actual stream URL from network requests
 - **Direct m3u8 input** — paste a known stream URL with optional `Referer` to skip detection
-- **Plugin-style downloader registry** — add new formats (DASH `.mpd`, fragmented `.m4s`, etc.) by subclassing `BaseDownloader`
+- **MPEG-DASH / `.mpd`** — also via `N_m3u8DL-RE`; video and audio are muxed into one MP4 (needs ffmpeg). Best quality only for now
+- **Plugin-style downloader registry** — add new formats (bare fragmented `.m4s`, etc.) by subclassing `BaseDownloader`
 - **Live progress** over WebSocket; queue, cancel, remove, "open folder"
 - **Cross-platform** — Windows, macOS, Linux
 
